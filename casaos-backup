@@ -1,0 +1,489 @@
+#!/bin/bash
+# =============================================================================
+# casaos-backup — interactive backup manager for home.internal (CasaOS)
+#
+#   casaos-backup            interactive menu
+#   casaos-backup --status   show snapshots / schedules / lock state
+#   casaos-backup --apply    apply config: install+refresh runners and timers
+#   casaos-backup --run ID   one backup run (used by systemd timers):
+#                            ID = server | desktop | extra
+#
+# Config: ~/.config/casaos-backup/config.conf
+# Repos:  server → /DATA/Backups/casaos.restic   (on home.internal)
+#         desktop → ~/.steam/casa-os-backup/home-internal.restic
+#         extra → any sftp: repo, executed from the server
+# =============================================================================
+set -uo pipefail
+
+CONF_DIR="$HOME/.config/casaos-backup"
+CONFIG="$CONF_DIR/config.conf"
+SERVER_HOST="root@home.internal"
+SERVER_LOCK="/run/casaos-backup.lock"
+DB_CONTAINERS="gitea gitea-act-runner navidrome"   # actively-written sqlite DBs
+# server runner (below) must stop the same containers — keep in sync
+MNT="$HOME/.steam/casa-os-backup/.server-mnt"
+DESKTOP_REPO_DEFAULT="$HOME/.steam/casa-os-backup/home-internal.restic"
+SERVER_REPO_DEFAULT="/DATA/Backups/casaos.restic"
+STALE_LOCK_SECS=$((3 * 3600))
+PASS_SERVER="$CONF_DIR/server.pass"     # copies also live in /etc/casaos-backup/ on the server
+PASS_DESKTOP="$CONF_DIR/desktop.pass"
+PASS_EXTRA="$CONF_DIR/extra.pass"
+
+# ---------------------------------------------------------------- pretty ---
+if [ -t 1 ]; then
+    B=$(tput bold); DIM=$(tput dim); R=$(tput sgr0); RED=$(tput setaf 1); GRN=$(tput setaf 2); YLW=$(tput setaf 3); CYN=$(tput setaf 6)
+else
+    B=""; DIM=""; R=""; RED=""; GRN=""; YLW=""; CYN=""
+fi
+hdr()  { printf "\n%s%s%s\n" "$B$CYN" "== $* " "$(printf '%*s' $((52 - ${#1})) '' | tr ' ' '=')$R"; }
+die()  { printf "%serror:%s %s\n" "$RED" "$R" "$*" >&2; exit 1; }
+info() { printf "%s%s%s\n" "$DIM" "$*" "$R"; }
+ok()   { printf "%s%s%s\n" "$GRN" "$*" "$R"; }
+confirm() { # confirm "question" [default-Y]
+    local def="${2:-Y}" ans
+    read -rp "$(printf '%s%s%s' "$B" "$1 " "$R")[$([ "$def" = Y ] && echo Y/n || echo y/N)] " ans
+    ans=${ans:-$def}; [[ "$ans" =~ ^[Yy] ]]
+}
+
+# --------------------------------------------------------------- config ---
+ensure_config() {
+    mkdir -p "$CONF_DIR"
+    [ -f "$CONFIG" ] && return
+    cat > "$CONFIG" <<EOF
+# casaos-backup configuration (edited by the script, safe to edit by hand)
+[general]
+server_host=$SERVER_HOST
+
+[server]      # snapshots stored ON home.internal
+enabled=1
+repo=$SERVER_REPO_DEFAULT
+time=03:30
+
+[desktop]     # snapshots pulled to this machine
+enabled=1
+repo=$DESKTOP_REPO_DEFAULT
+time=12:30
+
+[extra]       # optional third place: any sftp repo, run from the server
+enabled=0
+repo=
+time=04:15
+EOF
+    info "created default config $CONFIG"
+}
+conf_get() { # conf_get <section> <key>
+    local v; v=$(sed -n "/^\[$1\]/,/^\[/p" "$CONFIG" | grep "^$2=" | tail -1 | cut -d= -f2-)
+    echo "$v"
+}
+conf_set() { # conf_set <section> <key> <value>
+    local file="$CONFIG" tmp="$CONFIG.tmp"
+    if sed -n "/^\[$1\]/,/^\[/p" "$CONFIG" | grep -q "^$2="; then
+        awk -v s="[$1]" -v k="$2" -v v="$3" '
+            $0=="["s"]" {insec=1}
+            /^\[/ && $0!="["s"]" {insec=0}
+            insec && index($0,k"=")==1 {print k"="v; next}
+            {print}' "$CONFIG" > "$tmp" && mv "$tmp" "$CONFIG"
+    else
+        die "config key [$2] $3 missing — refusing to guess; check $CONFIG"
+    fi
+}
+
+# ------------------------------------------------------------------ ssh ---
+ssh_cmd() { ssh -o BatchMode=yes "$SERVER_HOST" "$@"; }
+
+# ---------------------------------------------------------------- locks ---
+lock_state() {  # prints "free" | "held <age>s" | "stale <age>s"
+    local age
+    if ! ssh_cmd "[ -d '$SERVER_LOCK' ]" >/dev/null 2>&1; then echo "free"; return; fi
+    age=$(ssh_cmd "stat -c %Y '$SERVER_LOCK'" 2>/dev/null) || { echo "held ?"; return; }
+    age=$(( $(date +%s) - age ))
+    if [ "$age" -gt "$STALE_LOCK_SECS" ]; then echo "stale ${age}s"; else echo "held ${age}s"; fi
+}
+check_can_run() {  # server-side lock must be free (desktop flow takes it right after)
+    local st; st=$(lock_state)
+    case "$st" in
+        free) ;;
+        stale*) die "stale server lock present — clean it via the menu (Configure → clean stale lock)" ;;
+        *) die "another backup is already running on the server (lock $st)" ;;
+    esac
+}
+lock_take()  { ssh_cmd "mkdir '$SERVER_LOCK'" >/dev/null 2>&1 || die "could not take server lock (another backup running?)"; }
+lock_drop()  { ssh_cmd "rmdir '$SERVER_LOCK'" >/dev/null 2>&1 || true; }
+
+# ------------------------------------------------------- backup: server ---
+# The server-side runner lives on the server (installed by --apply).
+# It takes the lock itself, so manual/automatic runs can never overlap.
+run_server_backup() {   # run_server_backup <repo-spec> <server-passfile>
+    ssh_cmd /usr/local/bin/casaos-backup-run.sh "$1" "$2"
+}
+
+# ------------------------------------------------------ backup: desktop ---
+run_desktop_backup() {
+    [ -f "$PASS_DESKTOP" ] || die "missing $PASS_DESKTOP"
+    local repo; repo=$(conf_get desktop repo)
+    local mounted=false restarted=false took=0
+    cleanup() {
+        local rc=$?
+        if $restarted; then ssh_cmd docker start $DB_CONTAINERS >/dev/null 2>&1 || true; fi
+        if $mounted;  then fusermount3 -u "$MNT" 2>/dev/null || true; fi
+        [ "$took" = 1 ] && lock_drop
+        exit $rc
+    }
+    trap cleanup EXIT
+    exec 9>"$CONF_DIR/run.lock"
+    flock -n 9 || die "a desktop backup is already running on this desktop"
+    check_can_run
+    lock_take; took=1
+    mkdir -p "$MNT"
+    echo "· mounting server (read-only)…"
+    sshfs "$SERVER_HOST:/" "$MNT" -o ro,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 \
+        || die "sshfs mount failed"
+    mounted=true
+    export RESTIC_REPOSITORY="$repo" RESTIC_PASSWORD_FILE="$PASS_DESKTOP"
+    [ -d "$repo" ] || restic init >/dev/null || die "restic init failed"
+    echo "· pausing $DB_CONTAINERS for a consistent snapshot…"
+    ssh_cmd docker stop $DB_CONTAINERS >/dev/null
+    restarted=true
+    set +e
+    restic backup \
+        "$MNT/DATA/AppData" "$MNT/var/lib/casaos" "$MNT/etc/casaos" "$MNT/var/lib/docker/volumes" \
+        --exclude act-toolcache --tag casaos
+    local rc=$?
+    echo "· restarting containers…"
+    ssh_cmd docker start $DB_CONTAINERS >/dev/null; restarted=false
+    [ "$rc" -le 3 ] || die "restic backup failed (rc=$rc)"   # rc 3 = warnings, snapshot saved
+    restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
+    ok "desktop backup done → $repo"
+}
+
+# -------------------------------------------------------------- restore ---
+snapshots_of() {  # snapshots_of <dest> — prints restic snapshot table
+    local dest="$1"
+    case "$dest" in
+        server|extra)
+            local repo pass tag; repo=$(conf_get "$dest" repo); pass="/etc/casaos-backup/$dest.pass"
+            ssh_cmd RESTIC_REPOSITORY="'$repo'" RESTIC_PASSWORD_FILE="'$pass'" restic snapshots --compact ;;
+        desktop)
+            RESTIC_REPOSITORY=$(conf_get desktop repo) RESTIC_PASSWORD_FILE="$PASS_DESKTOP" \
+                restic snapshots --compact ;;
+    esac
+}
+# desktop-repo snapshots store this prefix; strip it to get server paths
+DESKTOP_PREFIX="/home/hanafi/Backups/home-internal-mnt"
+
+menu_restore() {
+    local dest
+    dest=$(pick_destination "Restore from which repository?") || return
+    local snaps; snaps=$(snapshots_of "$dest" 2>/dev/null) || { warn "cannot read repo"; return; }
+    echo "$snaps" | tail -n +2
+    local sid
+    read -rp "$(printf '%s%s%s' "$B" "Snapshot ID to restore (prefix ok, q=cancel): " "$R")" sid
+    [[ "$sid" =~ ^[qQ]$ || -z "$sid" ]] && return
+    echo "$snaps" | grep -q "^$sid" || { warn "no snapshot matches '$sid'"; return; }
+
+    echo "  1) everything (full server rebuild set)"
+    echo "  2) a single app (from /DATA/AppData)"
+    local scope app
+    read -rp "$(printf '%s%s%s' "$B" "Scope [1]: " "$R")" scope; scope=${scope:-1}
+    if [ "$scope" = 2 ]; then
+        read -rp "$(printf '%s%s%s' "$B" "App folder name (e.g. navidrome): " "$R")" app
+        [ -n "$app" ] || { warn "no app given"; return; }
+    fi
+
+    # ---- restore to staging (never straight over live data) ----
+    local stage="/DATA/RESTORE/$sid" inc=()
+    if [ "$scope" = 2 ]; then
+        if [ "$dest" = desktop ]; then inc=(--include "$DESKTOP_PREFIX/DATA/AppData/$app")
+        else inc=(--include "/DATA/AppData/$app"); fi
+    fi
+    echo "· restoring to staging on server: $stage"
+    if [ "$dest" = desktop ]; then
+        local localstage="$HOME/restore-staging/$sid"
+        mkdir -p "$localstage"
+        RESTIC_REPOSITORY=$(conf_get desktop repo) RESTIC_PASSWORD_FILE="$PASS_DESKTOP" \
+            restic restore "$sid" --target "$localstage" "${inc[@]}" || return
+        local src="$localstage/$DESKTOP_PREFIX"
+        rsync -a "$src/" "$SERVER_HOST:$stage/" || return
+        rm -rf "$localstage"
+    else
+        ssh_cmd RESTIC_REPOSITORY="'$(conf_get "$dest" repo)'" \
+            RESTIC_PASSWORD_FILE="'/etc/casaos-backup/$dest.pass'" \
+            restic restore "$sid" --target "$stage" "${inc[@]}" || return
+    fi
+
+    # ---- offer to push into live paths ----
+    echo
+    if [ "$scope" = 2 ]; then
+        echo "Restored to: $stage/DATA/AppData/$app"
+        confirm "Copy it over the live /DATA/AppData/$app now? (overlay, no deletions)" N || { info "left in staging on the server"; return; }
+        rsync -a "$SERVER_HOST:$stage/DATA/AppData/$app/" "$SERVER_HOST:/DATA/AppData/$app/" || return
+        if ssh_cmd "docker ps --format '{{.Names}}' | grep -qx '$app'" >/dev/null 2>&1; then
+            ssh_cmd docker restart "$app" >/dev/null && echo "  (restarted container $app)"
+        else
+            info "container $app is not running — restart it after restoring"
+        fi
+    else
+        echo "Restored to: $stage/{DATA/AppData, etc/casaos, var/lib/casaos, var/lib/docker/volumes}"
+        confirm "Rsync all four trees over the live paths now? (overlay, no deletions)" N || { info "left in staging on the server"; return; }
+        local p
+        for p in "DATA/AppData/" "etc/casaos/" "var/lib/casaos/" "var/lib/docker/volumes/"; do
+            echo "  → /$p"
+            rsync -a "$SERVER_HOST:$stage/$p" "$SERVER_HOST:/$p" || { warn "failed at /$p — rest aborted"; return; }
+        done
+    fi
+    ok "restore applied. Restart affected apps or: ssh $SERVER_HOST 'cd /var/lib/casaos/apps/<app> && docker compose up -d'"
+}
+warn() { printf "%swarning:%s %s\n" "$YLW" "$R" "$*" >&2; }
+
+# --------------------------------------------------------------- status ---
+show_status() {
+    hdr "server lock"
+    echo "  $(lock_state)"
+    local d
+    for d in server desktop extra; do
+        local en repo t; en=$(conf_get "$d" enabled); repo=$(conf_get "$d" repo); t=$(conf_get "$d" time)
+        [ "$d" = extra ] && [ "$en" = 0 ] && continue
+        hdr "$d  [$([ "$en" = 1 ] && echo ON || echo OFF), daily $t]"
+        echo "  repo: ${repo/#$HOME/~}"
+        local n latest
+        if [ "$d" = desktop ]; then
+            n=$(RESTIC_REPOSITORY="$repo" RESTIC_PASSWORD_FILE="$PASS_DESKTOP" restic snapshots --compact 2>/dev/null | grep -cE '^[0-9a-f]{8}')
+            latest=$(RESTIC_REPOSITORY="$repo" RESTIC_PASSWORD_FILE="$PASS_DESKTOP" restic snapshots --compact 2>/dev/null | grep -E '^[0-9a-f]{8}' | tail -1 | awk '{print $1, $2, $3}')
+            du -sh "$repo" 2>/dev/null | awk '{print "  size: "$1}'
+            systemctl --user list-timers casaos-backup-desktop.timer --no-pager 2>/dev/null | sed -n 's/^NEXT.*//;2p' | awk '{print "  next: "$1" "$2" "$3}'
+        else
+            n=$(ssh_cmd RESTIC_REPOSITORY="'$repo'" RESTIC_PASSWORD_FILE="'/etc/casaos-backup/$d.pass'" restic snapshots --compact 2>/dev/null | grep -cE '^[0-9a-f]{8}')
+            latest=$(ssh_cmd RESTIC_REPOSITORY="'$repo'" RESTIC_PASSWORD_FILE="'/etc/casaos-backup/$d.pass'" restic snapshots --compact 2>/dev/null | grep -E '^[0-9a-f]{8}' | tail -1 | awk '{print $1, $2, $3}')
+            ssh_cmd du -sh "$repo" 2>/dev/null | awk '{print "  size: "$1}'
+            ssh_cmd systemctl list-timers "casaos-backup-$d.timer" --no-pager 2>/dev/null | sed -n 2p | awk '{print "  next: "$1" "$2" "$3}'
+        fi
+        echo "  snapshots: ${n:-0}   latest: ${latest:-none}"
+    done
+}
+
+# ----------------------------------------------------------- configure ---
+write_server_runner() {
+    ssh_cmd 'cat > /usr/local/bin/casaos-backup-run.sh && chmod 755 /usr/local/bin/casaos-backup-run.sh' <<'RUNNER'
+#!/bin/bash
+# Installed by casaos-backup manager (Dell). Usage: casaos-backup-run.sh <repo> <passfile>
+set -uo pipefail
+REPO="$1"; PASS="$2"; LOCK=/run/casaos-backup.lock
+DB="gitea gitea-act-runner navidrome"   # keep in sync with casaos-backup on the Dell
+took=0
+cleanup(){ docker start $DB >/dev/null 2>&1 || true; [ "$took" = 1 ] && rmdir "$LOCK" 2>/dev/null; }
+trap cleanup EXIT HUP INT TERM PIPE
+if [ -d "$LOCK" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$LOCK") ))
+    if [ "$age" -gt 10800 ]; then echo "stale lock (${age}s), taking over"; rmdir "$LOCK" 2>/dev/null || true
+    else echo "another backup is running (lock ${age}s old)"; exit 1; fi
+fi
+mkdir "$LOCK" 2>/dev/null && took=1 || { echo "lock race, aborting"; exit 1; }
+export RESTIC_REPOSITORY="$REPO" RESTIC_PASSWORD_FILE="$PASS"
+restic snapshots >/dev/null 2>&1 || restic init
+docker stop $DB >/dev/null
+set +e
+restic backup /DATA/AppData /var/lib/casaos /etc/casaos /var/lib/docker/volumes \
+    --exclude act-toolcache --tag casaos
+rc=$?
+set -e
+docker start $DB >/dev/null
+[ "$rc" -le 3 ] || exit "$rc"    # rc 3 = saved with warnings (unreadable symlink metadata)
+restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
+echo "backup ok → $REPO"
+RUNNER
+}
+write_server_timer() {  # write_server_timer <name> <repo> <pass> <HH:MM> <0|1>
+    local name="$1" repo="$2" pass="$3" time="$4" en="$5" svc timer
+    svc="[Unit]
+Description=casaos-backup $name (via casaos-backup-run.sh)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/casaos-backup-run.sh $repo $pass
+TimeoutStartSec=4h
+"
+    timer="[Unit]
+Description=casaos-backup $name daily at $time
+
+[Timer]
+OnCalendar=*-*-* $time:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"
+    printf '%s' "$svc"   | ssh_cmd "cat > /etc/systemd/system/casaos-backup-$name.service"
+    printf '%s' "$timer" | ssh_cmd "cat > /etc/systemd/system/casaos-backup-$name.timer"
+    if [ "$en" = 1 ]; then
+        ssh_cmd "systemctl daemon-reload && systemctl enable --now casaos-backup-$name.timer" >/dev/null
+    else
+        ssh_cmd "systemctl disable --now casaos-backup-$name.timer >/dev/null 2>&1; systemctl daemon-reload" >/dev/null
+    fi
+}
+write_desktop_units() {  # write_desktop_units <HH:MM> <0|1>
+    local time="$1" en="$2" udir="$HOME/.config/systemd/user" self
+    self="$(readlink -f "$0")"
+    mkdir -p "$udir"
+    printf '%s\n' \
+"[Unit]
+Description=casaos-backup desktop pull
+
+[Service]
+Type=oneshot
+ExecStart=$self --run desktop
+TimeoutStartSec=4h
+" > "$udir/casaos-backup-desktop.service"
+    printf '%s\n' \
+"[Unit]
+Description=casaos-backup desktop daily at $time
+
+[Timer]
+OnCalendar=*-*-* $time:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+" > "$udir/casaos-backup-desktop.timer"
+    systemctl --user daemon-reload
+    if [ "$en" = 1 ]; then systemctl --user enable --now casaos-backup-desktop.timer >/dev/null 2>&1
+    else systemctl --user disable --now casaos-backup-desktop.timer >/dev/null 2>&1; fi
+}
+apply_config() {
+    hdr "applying configuration"
+    # --- server stack ---
+    echo "· server: restic + runner"
+    ssh_cmd 'command -v restic >/dev/null || { apt-get update -qq >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" install -y restic >/dev/null; }' \
+        || die "could not install restic on server"
+    ssh_cmd 'mkdir -p /etc/casaos-backup'
+    write_server_runner
+    if [ ! -f "$PASS_SERVER" ]; then openssl rand -base64 24 > "$PASS_SERVER"; chmod 600 "$PASS_SERVER"; fi
+    scp -o BatchMode=yes -q "$PASS_SERVER" "$SERVER_HOST:/etc/casaos-backup/server.pass"
+    ssh_cmd 'chmod 600 /etc/casaos-backup/server.pass'
+    write_server_timer server "$(conf_get server repo)" /etc/casaos-backup/server.pass "$(conf_get server time)" "$(conf_get server enabled)"
+    ok "server destination applied (daily $(conf_get server time))"
+    # --- extra destination (only if enabled with a repo) ---
+    if [ "$(conf_get extra enabled)" = 1 ] && [ -n "$(conf_get extra repo)" ]; then
+        [ -f "$PASS_EXTRA" ] || { openssl rand -base64 24 > "$PASS_EXTRA"; chmod 600 "$PASS_EXTRA"; }
+        scp -o BatchMode=yes -q "$PASS_EXTRA" "$SERVER_HOST:/etc/casaos-backup/extra.pass"
+        ssh_cmd 'chmod 600 /etc/casaos-backup/extra.pass'
+        write_server_timer extra "$(conf_get extra repo)" /etc/casaos-backup/extra.pass "$(conf_get extra time)" 1
+        ok "extra destination applied (daily $(conf_get extra time))"
+    else
+        ssh_cmd 'systemctl disable --now casaos-backup-extra.timer >/dev/null 2>&1; rm -f /etc/systemd/system/casaos-backup-extra.service /etc/systemd/system/casaos-backup-extra.timer; systemctl daemon-reload' >/dev/null 2>&1
+    fi
+    # --- desktop ---
+    write_desktop_units "$(conf_get desktop time)" "$(conf_get desktop enabled)"
+    ok "desktop destination applied (daily $(conf_get desktop time))"
+    # --- linger so the user timer fires even before login ---
+    if [ "$(conf_get desktop enabled)" = 1 ] && ! loginctl show-user "$USER" 2>/dev/null | grep -q '^Linger=yes'; then
+        SUDO_ASKPASS=/usr/libexec/openssh/gnome-ssh-askpass sudo -A loginctl enable-linger "$USER" 2>/dev/null \
+            && ok "linger enabled (desktop backup runs from boot)" \
+            || warn "could not enable linger (sudo declined) — desktop backup runs only while you are logged in"
+    fi
+    echo; info "done. See timers: systemctl --user list-timers 'casaos-*'; ssh $SERVER_HOST systemctl list-timers 'casaos-*'"
+}
+ask_time() {  # ask_time <prompt> <current> → echoes HH:MM
+    local t
+    while true; do
+        read -rp "$(printf '%s%s%s' "$B" "$1 [$2]: " "$R")" t
+        t=${t:-$2}
+        [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && { echo "$t"; return; }
+        warn "format HH:MM (24h)"
+    done
+}
+menu_configure() {
+    while true; do
+        hdr "automatic backups"
+        printf "  %sserver%s   %s  daily %s\n" "$B" "$R" "$([ "$(conf_get server enabled)" = 1 ] && echo ${GRN}ON${R} || echo ${RED}OFF${R})" "$(conf_get server time)"
+        printf "  %sdesktop%s  %s  daily %s\n" "$B" "$R" "$([ "$(conf_get desktop enabled)" = 1 ] && echo ${GRN}ON${R} || echo ${RED}OFF${R})" "$(conf_get desktop time)"
+        printf "  %sextra%s    %s  daily %s  %s\n" "$B" "$R" "$([ "$(conf_get extra enabled)" = 1 ] && echo ${GRN}ON${R} || echo ${RED}OFF${R})" "$(conf_get extra time)" "$(conf_get extra repo)"
+        echo
+        echo "  1) toggle server     2) set server time     3) toggle desktop    4) set desktop time"
+        echo "  5) configure extra (3rd SSH destination)"
+        echo "  6) clean stale lock  7) re-apply now       b) back"
+        local c; read -rp "$(printf '%s%s%s' "$B" "choice: " "$R")" c
+        case "$c" in
+            1) conf_set server enabled "$([ "$(conf_get server enabled)" = 1 ] && echo 0 || echo 1)" ;;
+            2) conf_set server time "$(ask_time "server backup time" "$(conf_get server time)")" ;;
+            3) conf_set desktop enabled "$([ "$(conf_get desktop enabled)" = 1 ] && echo 0 || echo 1)" ;;
+            4) conf_set desktop time "$(ask_time "desktop backup time" "$(conf_get desktop time)")" ;;
+            5) configure_extra ;;
+            6) local st=$(lock_state)
+               case "$st" in free*) info "lock is free" ;; *) ssh_cmd "rmdir '$SERVER_LOCK'" 2>/dev/null && ok "lock removed" || warn "could not remove lock (still held?)" ;; esac ;;
+            7) apply_config ;;
+            b|q|'') return ;;
+        esac
+    done
+}
+configure_extra() {
+    echo "Third destination: a restic repo reachable by SSH from the server, e.g."
+    echo "  sftp:root@otherhost:/backups/casaos.restic     (host must be reachable from home.internal)"
+    local repo
+    read -rp "$(printf '%s%s%s' "$B" "repo spec (empty=disable): " "$R")" repo
+    if [ -z "$repo" ]; then conf_set extra enabled 0; conf_set extra repo ""; info "extra disabled"; return; fi
+    conf_set extra repo "$repo"
+    conf_set extra time "$(ask_time "extra backup time" "$(conf_get extra time)")"
+    conf_set extra enabled 1
+    echo "· testing from the server (repo will be created on first run)…"
+    ssh_cmd "command -v restic >/dev/null && RESTIC_PASSWORD_FILE=/etc/casaos-backup/extra.pass restic -r '$repo' snapshots" >/dev/null 2>&1 \
+        || info "not reachable yet — it will be initialized on first backup/apply"
+}
+
+# ------------------------------------------------------------- backup ----
+pick_destination() {  # pick_destination <prompt> → echoes server|desktop|extra ; rc1=cancel
+    echo "$1" >&2
+    local opts=() i=1 d
+    for d in server desktop extra; do
+        [ "$d" = extra ] && [ "$(conf_get extra enabled)" != 1 ] && continue
+        printf "  %d) %s%s%s  %s\n" "$i" "$B" "$d" "$R" "$(conf_get "$d" repo)" >&2
+        opts+=("$d"); i=$((i+1))
+    done
+    local c; read -rp "$(printf '%s%s%s' "$B" "choice [1]: " "$R")" c; c=${c:-1}
+    [[ "$c" =~ ^[qQ]$ ]] && return 1
+    local idx=$((c-1))
+    [ "$idx" -ge 0 ] && [ "$idx" -lt "${#opts[@]}" ] || { warn "bad choice"; return 1; }
+    echo "${opts[$idx]}"
+}
+do_backup() {
+    local d; d=$(pick_destination "Backup to which destination?") || return
+    run_one "$d"
+}
+run_one() {
+    local d="$1"
+    hdr "backup → $d"
+    case "$d" in
+        server) run_server_backup "$(conf_get server repo)" /etc/casaos-backup/server.pass ;;
+        desktop) run_desktop_backup ;;
+        extra)   run_server_backup "$(conf_get extra repo)" /etc/casaos-backup/extra.pass ;;
+    esac
+}
+
+# --------------------------------------------------------------- main -----
+menu() {
+    ensure_config
+    while true; do
+        printf "\n%s%s CasaOS Backup Manager — home.internal %s\n" "$B$CYN" "" "$R"
+        printf "  lock: %s\n" "$(lock_state)"
+        echo "  --------------------------------------------------
+  1) Backup now
+  2) Restore (any snapshot version)
+  3) Status
+  4) Configure automatic backups
+  q) Quit"
+        local c; read -rp "$(printf '%s%s%s' "$B" "choice: " "$R")" c
+        case "$c" in
+            1) do_backup ;;
+            2) menu_restore ;;
+            3) show_status ;;
+            4) menu_configure ;;
+            q|Q|'') clear 2>/dev/null; exit 0 ;;
+            *) warn "unknown option" ;;
+        esac
+    done
+}
+case "${1:-}" in
+    --run)   ensure_config; run_one "${2:?destination required (server|desktop|extra)}" ;;
+    --apply) ensure_config; apply_config ;;
+    --status) ensure_config; show_status ;;
+    --help|-h|"") menu ;;
+esac
