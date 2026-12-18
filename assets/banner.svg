@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="casaos-backup: daily restic snapshots of a CasaOS server to the server, your desktop and a third host">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f172a"/>
+      <stop offset="1" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#22c55e"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#64748b"/>
+    </marker>
+    <clipPath id="card"><rect width="1280" height="360" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+  <rect width="1280" height="360" rx="24" fill="url(#bg)"/>
+  <rect x="0" y="352" width="1280" height="8" fill="url(#accent)"/>
+
+  <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <text x="64" y="120" font-size="56" font-weight="700" fill="#f8fafc">casaos-backup</text>
+    <text x="64" y="168" font-size="22" fill="#94a3b8">Daily restic snapshots of a CasaOS home server,</text>
+    <text x="64" y="198" font-size="22" fill="#94a3b8">on the server, your desktop or a third host.</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">
+      <rect x="64" y="236" width="150" height="36" rx="8" fill="#1e293b"/>
+      <text x="80" y="260" fill="#38bdf8">--run</text>
+      <rect x="226" y="236" width="150" height="36" rx="8" fill="#1e293b"/>
+      <text x="242" y="260" fill="#38bdf8">--apply</text>
+      <rect x="388" y="236" width="150" height="36" rx="8" fill="#1e293b"/>
+      <text x="404" y="260" fill="#38bdf8">--status</text>
+    </g>
+  </g>
+
+  <!-- server -->
+  <g transform="translate(700 120)">
+    <rect width="140" height="120" rx="14" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+    <rect x="20" y="22" width="100" height="18" rx="4" fill="#334155"/>
+    <rect x="20" y="50" width="100" height="18" rx="4" fill="#334155"/>
+    <rect x="20" y="78" width="100" height="18" rx="4" fill="#334155"/>
+    <circle cx="108" cy="31" r="4" fill="#22c55e"/>
+    <circle cx="108" cy="59" r="4" fill="#22c55e"/>
+    <circle cx="108" cy="87" r="4" fill="#22c55e"/>
+    <text x="70" y="148" text-anchor="middle" font-family="ui-sans-serif, Helvetica, Arial, sans-serif" font-size="16" fill="#cbd5e1">CasaOS server</text>
+  </g>
+
+  <!-- arrows -->
+  <g stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M850 160 C 920 160, 940 90, 1010 90"/>
+    <path d="M850 180 L 1010 180"/>
+    <path d="M850 200 C 920 200, 940 270, 1010 270"/>
+  </g>
+
+  <!-- snapshot stacks -->
+  <g font-family="ui-sans-serif, Helvetica, Arial, sans-serif" font-size="15">
+    <g transform="translate(1020 64)">
+      <rect x="8" y="0" width="150" height="44" rx="8" fill="#0b3b52"/>
+      <rect x="4" y="6" width="150" height="44" rx="8" fill="#0e4f6e"/>
+      <rect x="0" y="12" width="150" height="44" rx="8" fill="#155e75" stroke="#38bdf8"/>
+      <text x="14" y="40" fill="#f0f9ff">server · 03:30</text>
+    </g>
+    <g transform="translate(1020 154)">
+      <rect x="8" y="0" width="150" height="44" rx="8" fill="#0b3b52"/>
+      <rect x="4" y="6" width="150" height="44" rx="8" fill="#0e4f6e"/>
+      <rect x="0" y="12" width="150" height="44" rx="8" fill="#155e75" stroke="#38bdf8"/>
+      <text x="14" y="40" fill="#f0f9ff">desktop · 12:30</text>
+    </g>
+    <g transform="translate(1020 244)">
+      <rect x="8" y="0" width="150" height="44" rx="8" fill="#14532d"/>
+      <rect x="4" y="6" width="150" height="44" rx="8" fill="#166534"/>
+      <rect x="0" y="12" width="150" height="44" rx="8" fill="#15803d" stroke="#22c55e"/>
+      <text x="14" y="40" fill="#f0fdf4">extra · sftp</text>
+    </g>
+  </g>
+  </g>
+</svg>

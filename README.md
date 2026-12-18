@@ -1,95 +1,105 @@
-<div align="center">
+<p align="center"><img src="assets/banner.svg" alt="casaos-backup: daily restic snapshots of a CasaOS server to the server, your desktop and a third host" width="100%"></p>
 
-# CasaOS · Backup · restic
+<p align="center">
+  <img src="https://img.shields.io/badge/Bash-script-4EAA25?style=flat-square&logo=gnubash&logoColor=white" alt="Bash">
+  <img src="https://img.shields.io/badge/restic-snapshots-0175BC?style=flat-square" alt="restic">
+  <img src="https://img.shields.io/badge/systemd-timers-30D475?style=flat-square" alt="systemd timers">
+  <img src="https://img.shields.io/badge/CasaOS-home%20server-FF6F00?style=flat-square" alt="CasaOS">
+</p>
 
-**An interactive backup manager for a CasaOS home server — snapshots on the server, on your desktop, or a third host of your choosing.**
+`casaos-backup` is one Bash script that backs up a CasaOS home server with
+[restic](https://restic.net). It keeps versioned, deduplicated snapshots in up to three
+places, runs them every day on systemd timers, and restores any version through a menu.
 
-![Bash](https://img.shields.io/badge/Bash-interactive-4EAA25?style=flat-square&logo=gnubash&logoColor=white)
-![restic](https://img.shields.io/badge/restic-snapshots%20%2B%20dedup-0175BC?style=flat-square)
-![CasaOS](https://img.shields.io/badge/CasaOS-0.4-FF6F00?style=flat-square)
-![Locking](https://img.shields.io/badge/overlaps-impossible-CR039B?style=flat-square)
-![Setup](https://img.shields.io/badge/--apply-idempotent-51A2DA?style=flat-square)
+## How it works
 
-</div>
+1. **What gets saved:** app configs and databases (`/DATA/AppData`), every compose file and
+   Caddy's root CA (`/var/lib/casaos`), `/etc/casaos`, and the named Docker volumes. Media,
+   the OS and Docker images are left out, because they can be rebuilt or re-downloaded.
+2. **Where it goes:** each destination is its own restic repository.
 
-One command. `casaos-backup` opens a menu that backs up, restores **any snapshot
-version**, shows status, and configures the automatic schedule — per destination,
-separately. No daemon to babysit: systemd timers on each machine do the nightly
-work, and `--apply` (re)installs everything from the config file.
+   | Destination | Where the snapshots live | Who runs it |
+   |---|---|---|
+   | `server` | a repo on the server itself | a systemd timer on the server |
+   | `desktop` | a repo on your desktop, read from the server over sshfs | a systemd user timer on your desktop |
+   | `extra` | any host the server can reach over SSH (`sftp:`) | a systemd timer on the server |
 
-```
-$ casaos-backup --status
+3. **A consistent copy:** before each run the script takes a lock on the server and pauses the
+   containers with live SQLite databases (`gitea`, `gitea-act-runner`, `navidrome`). It starts
+   them again on any exit, even after an error. A second run refuses to start while the lock is
+   held, and a lock older than 3 hours counts as stale.
+4. **Only changes are stored:** restic splits files into chunks and saves each chunk once. The
+   first snapshot holds everything (about 4.3 GiB compressed here), and later ones add only what changed.
+5. **Old snapshots are pruned:** after each run it keeps 14 daily, 8 weekly and
+   6 monthly snapshots and deletes the rest.
 
-== server  [ON, daily 03:30] ===========================
-  repo: /DATA/Backups/casaos.restic
-  size: 4.4G
-  snapshots: 2   latest: 0bb1f748 2026-10-22 12:13:36
+## Install
 
-== desktop  [ON, daily 12:30] ==========================
-  repo: /home/hanafi/.steam/casa-os-backup/home-internal.restic
-  size: 4.4G
-  snapshots: 3   latest: 0b769ec1 2026-10-22 15:16:21
-```
-
-## 📦 What a snapshot holds
-
-Everything needed to rebuild the server on fresh hardware, and nothing that
-docker can rebuild itself:
-
-- `/DATA/AppData` — every app's config + database (gitea repos, jellyfin, navidrome…)
-- `/var/lib/casaos` — all compose files **and Caddy's root CA**, so device-installed
-  certificates keep working after a rebuild
-- `/etc/casaos` and the named docker volumes (a rebuildable runner cache excluded)
-
-Not backed up, on purpose: media libraries, the OS itself, docker images.
-Snapshot mode is chunk-level dedup — the first run stores ~4.3 GiB compressed,
-every later run adds only what actually changed.
-
-## 🗺 Destinations
-
-| Destination | Where snapshots live | Timer lives on |
-|---|---|---|
-| `server` | a restic repo on the server itself | the server — runs even if your desktop is off |
-| `desktop` | a restic repo pulled over sshfs | your desktop (user timer + linger) |
-| `extra` | any host reachable by SSH from the server | the server |
-
-The server-local copy survives app mistakes and botched upgrades; the desktop
-copy is the one that survives the server's disk dying. Keep both.
-
-## 🔒 Overlap-proof by construction
-
-Every run takes a lock on the server before pausing the three containers with
-live sqlite databases (`gitea`, `gitea-act-runner`, `navidrome`), and the
-runner's trap restarts them on *any* exit — including signals. A second run
-finding the lock held refuses to start; a lock older than three hours is
-recognised as stale and taken over. `--apply` installs the runner with this
-behaviour; you never manage it by hand.
-
-## 🔧 Install
+Requirements on your desktop: `restic`, `sshfs`, and SSH key access as root to the server.
 
 ```bash
 git clone https://github.com/Jazzmedo/casaos-backup.git
 cp casaos-backup/casaos-backup ~/.local/bin/
-casaos-backup --apply     # installs restic on the server, the runner, both timers
+casaos-backup --apply
 ```
 
-`--apply` is idempotent — run it after editing `~/.config/casaos-backup/config.conf`
-or from the menu after any change.
+The server address is `SERVER_HOST` at the top of the script (`root@home.internal` by default).
+Change it before the first run if your server has another name.
 
-| Flag | What it does |
+## Commands
+
+| Command | What it does |
 |---|---|
-| `casaos-backup` | interactive menu |
-| `casaos-backup --run server\|desktop\|extra` | one backup, no prompts (what the timers call) |
-| `casaos-backup --apply` | install/refresh runners + timers from config |
-| `casaos-backup --status` | snapshots, sizes, schedules, lock state |
+| `casaos-backup` | Opens the menu: back up now, restore, status, and configure automatic backups. |
+| `casaos-backup --run server` | Takes one snapshot into the repo on the server. |
+| `casaos-backup --run desktop` | Mounts the server read-only and takes one snapshot into the repo on your desktop. |
+| `casaos-backup --run extra` | Takes one snapshot into the third (SSH) destination, run from the server. |
+| `casaos-backup --apply` | Installs restic and the runner on the server, creates the repo passwords, and writes the systemd timers from your config. Safe to run again. |
+| `casaos-backup --status` | Shows each destination's schedule, repo size, number of snapshots, the latest one, and the lock state. |
 
-## 📗 Docs
+Menu → **Configure automatic backups** turns each destination on or off, sets its time, adds
+the extra destination, clears a stale lock, and re-applies the config.
 
-- **[RESTORE.md](RESTORE.md)** — the restore guide: menu flow, staging-first
-  policy, full rebuild-on-fresh-hardware procedure
-- **[AGENTS.md](AGENTS.md)** — the same operations without any interaction:
-  exact commands, exit codes, lock rules and verification steps for an AI agent
-  or a script
+## Daily snapshots
 
-Restores never touch live data directly: snapshots land in staging
-(`/DATA/RESTORE/<id>/` on the server) and are copied over only after you confirm.
+Every enabled destination gets a systemd timer that takes one snapshot a day.
+
+1. **Pick the times.** Use the menu (Configure automatic backups), or edit
+   `~/.config/casaos-backup/config.conf`:
+
+   ```ini
+   [server]
+   enabled=1
+   time=03:30
+
+   [desktop]
+   enabled=1
+   time=12:30
+
+   [extra]
+   enabled=0
+   repo=sftp:root@otherhost:/backups/casaos.restic
+   time=04:15
+   ```
+
+2. **Apply it.** `casaos-backup --apply` writes the timers (`OnCalendar=*-*-* HH:MM:00`) and
+   enables them. It also turns on systemd *linger* for your user, so the desktop timer runs
+   even before you log in.
+3. **Check that they're scheduled.**
+
+   ```bash
+   systemctl --user list-timers 'casaos-*'                 # desktop timer
+   ssh root@home.internal systemctl list-timers 'casaos-*'  # server and extra timers
+   casaos-backup --status                                  # snapshots taken so far
+   ```
+
+The timers use `Persistent=true`, so a run missed while a machine was off happens as soon as
+it is back on. Keep both `server` and `desktop` on: the server copy covers bad upgrades and app
+mistakes, and the desktop copy survives the server's disk dying.
+
+## Restore
+
+Pick **Restore** in the menu, choose a destination and any snapshot. Files go to a staging
+folder on the server (`/DATA/RESTORE/<id>/`) first, and nothing replaces live data until you
+confirm. The full guide, including a rebuild on new hardware, is in [RESTORE.md](RESTORE.md).
+[AGENTS.md](AGENTS.md) has the same operations as plain commands for scripts and AI agents.
